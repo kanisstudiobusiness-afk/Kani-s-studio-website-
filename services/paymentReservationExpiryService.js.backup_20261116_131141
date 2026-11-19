@@ -1,0 +1,79 @@
+﻿const PaymentReservation = require("../models/PaymentReservation");
+const {
+    releaseReservationStock,
+} = require("../controllers/paymentController");
+
+const INTERVAL_MS = 60 * 1000;
+const BATCH_SIZE = 50;
+
+let expiryInterval = null;
+let isProcessing = false;
+
+const processExpiredReservations = async () => {
+    if (isProcessing) return;
+
+    isProcessing = true;
+
+    try {
+        const reservations = await PaymentReservation.find({
+            status: "pending",
+            expiresAt: { $lte: new Date() },
+        })
+            .select("_id")
+            .sort({ expiresAt: 1 })
+            .limit(BATCH_SIZE)
+            .lean();
+
+        for (const reservation of reservations) {
+            try {
+                await releaseReservationStock(
+                    reservation._id,
+                    "Payment reservation expired after 15 minutes"
+                );
+
+                console.log(
+                    `[Payment Expiry] Processed: ${reservation._id}`
+                );
+            } catch (error) {
+                console.error(
+                    `[Payment Expiry] Failed ${reservation._id}:`,
+                    error.message
+                );
+            }
+        }
+    } catch (error) {
+        console.error("[Payment Expiry] Worker error:", error.message);
+    } finally {
+        isProcessing = false;
+    }
+};
+
+const startPaymentReservationExpiryService = () => {
+    if (expiryInterval) return;
+
+    console.log("[Payment Expiry] Worker started.");
+
+    processExpiredReservations();
+
+    expiryInterval = setInterval(
+        processExpiredReservations,
+        INTERVAL_MS
+    );
+
+    if (typeof expiryInterval.unref === "function") {
+        expiryInterval.unref();
+    }
+};
+
+const stopPaymentReservationExpiryService = () => {
+    if (expiryInterval) {
+        clearInterval(expiryInterval);
+        expiryInterval = null;
+    }
+};
+
+module.exports = {
+    startPaymentReservationExpiryService,
+    stopPaymentReservationExpiryService,
+    processExpiredReservations,
+};
