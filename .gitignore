@@ -8,3 +8,6 @@ coverage/
 *.bak
 server.js.backup_*
 dress.jpg
+*.backup_*
+scripts/auth-backup-*/
+uploads/
