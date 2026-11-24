@@ -1,5 +1,4 @@
-﻿
-require("dotenv").config();
+﻿require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
@@ -27,6 +26,7 @@ const cartRoutes = require("./routes/cartRoutes");
 const orderRoutes = require("./routes/orderRoutes");
 const paymentRoutes = require("./routes/paymentRoutes");
 const { paymentWebhook } = require("./controllers/paymentWebhookController");
+
 // ========================================
 // EXPRESS APPLICATION
 // ========================================
@@ -34,14 +34,48 @@ const { paymentWebhook } = require("./controllers/paymentWebhookController");
 const app = express();
 
 // ========================================
+// PROXY TRUST
+// ========================================
+// The app runs behind Render's proxy (and Vercel's rewrite in front of it).
+// Without this, every visitor appears to have the proxy's IP, so any
+// IP-based rate limiter counts all users as ONE client and returns 429.
+// This MUST stay above helmet, cors, rate limiters and all routes.
+
+app.set("trust proxy", 1);
+
+// ========================================
 // SECURITY MIDDLEWARE
 // ========================================
 
 app.use(helmet());
 
+// CORS: CLIENT_URL may hold one URL or several separated by commas.
+// Trailing slashes are removed because browsers send origins without them.
+
+const normalizeOrigin = (value) => value.trim().replace(/\/+$/, "");
+
+const allowedOrigins = [
+  ...(process.env.CLIENT_URL || "").split(","),
+  "https://kanis-frontend.vercel.app",
+  "http://localhost:5173",
+  "http://localhost:3000",
+]
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL,
+    origin: (origin, callback) => {
+      // Allow requests with no Origin header (curl, server-to-server,
+      // same-origin requests through the Vercel /api rewrite).
+      if (!origin) return callback(null, true);
+
+      if (allowedOrigins.includes(normalizeOrigin(origin))) {
+        return callback(null, true);
+      }
+
+      return callback(new Error(`CORS blocked for origin: ${origin}`));
+    },
     credentials: true,
   })
 );
@@ -50,7 +84,12 @@ app.use(
 // BODY PARSING
 // ========================================
 
-app.post("/api/v1/payments/webhook", express.raw({ type: "application/json" }), paymentWebhook);
+// Payment webhook needs the RAW body, so it is registered before express.json()
+app.post(
+  "/api/v1/payments/webhook",
+  express.raw({ type: "application/json" }),
+  paymentWebhook
+);
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
@@ -113,11 +152,6 @@ app.use("/api/v1/collections", collectionRoutes);
 app.use("/api/v1/products", productRoutes);
 
 // ========================================
-// ========================================
-// ========================================
-// ========================================
-
-// ========================================
 // INVENTORY MANAGEMENT
 // ========================================
 
@@ -154,6 +188,15 @@ app.use((req, res) => {
 
 app.use((err, req, res, next) => {
   console.error("Server error:", err.message);
+
+  // CORS ERROR
+
+  if (err.message && err.message.startsWith("CORS blocked")) {
+    return res.status(403).json({
+      success: false,
+      message: "Origin not allowed.",
+    });
+  }
 
   // MULTER FILE SIZE ERROR
 
@@ -248,6 +291,7 @@ const startServer = async () => {
 
       console.log("MongoDB: Connected");
       console.log(`Email service: ${mailConnected ? "Connected" : "Unavailable"}`);
+      console.log(`Allowed origins: ${allowedOrigins.join(", ")}`);
 
       console.log("------------------------------------");
       console.log("REGISTERED API MODULES");
@@ -283,7 +327,6 @@ const startServer = async () => {
     server.on("error", (error) => {
       console.error("HTTP server error:", error.message);
     });
-
   } catch (error) {
     console.error("Server startup failed:", error.message);
     process.exit(1);
@@ -301,9 +344,3 @@ startServer();
 // ========================================
 
 module.exports = app;
-
-
-
-
-
-
