@@ -1,61 +1,39 @@
-﻿const crypto = require("crypto");
 const User = require("../models/User");
 const generateCustomerToken = require("../utils/generateCustomerToken");
-
-const {
-    sendVerificationEmail,
-    sendPasswordResetEmail,
-} = require("../config/mail");
 
 const {
     setAuthCookies,
     clearAuthCookies,
 } = require("../utils/authCookies");
 
-const createToken = () => crypto.randomBytes(32).toString("hex");
+// 3-30 characters: lowercase letters, numbers, dots and underscores.
+const USERNAME_PATTERN = /^[a-z0-9_.]{3,30}$/;
 
-const hashToken = (token) =>
-    crypto.createHash("sha256").update(token).digest("hex");
-
-// Frontend origin used in email links (must match your Vite app, e.g. http://localhost:5173)
-const getFrontendUrl = () =>
-    (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "");
-
-// CUSTOMER REGISTRATION
+// CUSTOMER REGISTRATION (username + password only)
 const registerCustomer = async (req, res) => {
     try {
-        const { name, email, password, phone } = req.body || {};
+        const { username, password } = req.body || {};
 
         if (
-            typeof name !== "string" ||
-            typeof email !== "string" ||
+            typeof username !== "string" ||
             typeof password !== "string" ||
-            !name.trim() ||
-            !email.trim() ||
+            !username.trim() ||
             !password
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Name, email and password are required.",
+                message: "Username and password are required.",
             });
         }
 
-        if (name.trim().length > 100) {
+        const displayName = username.trim();
+        const normalizedUsername = displayName.toLowerCase();
+
+        if (!USERNAME_PATTERN.test(normalizedUsername)) {
             return res.status(400).json({
                 success: false,
-                message: "Name cannot exceed 100 characters.",
-            });
-        }
-
-        const normalizedEmail = email.trim().toLowerCase();
-
-        if (
-            normalizedEmail.length > 254 ||
-            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Please provide a valid email address.",
+                message:
+                    "Username must be 3 to 30 characters and use only letters, numbers, dots or underscores.",
             });
         }
 
@@ -66,78 +44,43 @@ const registerCustomer = async (req, res) => {
             });
         }
 
-        if (
-            phone !== undefined &&
-            phone !== null &&
-            (typeof phone !== "string" || phone.length > 30)
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Please provide a valid phone number.",
-            });
-        }
-
-        const existingUser = await User.findOne({ email: normalizedEmail });
+        const existingUser = await User.exists({ username: normalizedUsername });
 
         if (existingUser) {
             return res.status(409).json({
                 success: false,
-                message: "An account with this email already exists.",
+                message: "That username is already taken.",
             });
         }
-
-        const verificationToken = createToken();
 
         const customer = await User.create({
-            name: name.trim(),
-            email: normalizedEmail,
+            name: displayName,
+            username: normalizedUsername,
             password,
-            phone: phone ? phone.trim() : null,
             role: "customer",
-            isEmailVerified: false,
-            emailVerificationTokenHash: hashToken(verificationToken),
-            emailVerificationExpires: new Date(Date.now() + 86400000),
         });
-
-        // Link opens the storefront account page, which calls the verify-email API
-        const verificationUrl =
-            getFrontendUrl() + "/account?mode=verify" +
-            "&token=" + encodeURIComponent(verificationToken) +
-            "&email=" + encodeURIComponent(normalizedEmail);
-
-        try {
-            await sendVerificationEmail(
-                normalizedEmail,
-                verificationUrl,
-                customer.name
-            );
-        } catch (mailError) {
-            // Keep the account and verification token so email delivery
-            // can be retried through a future resend-verification endpoint.
-            console.error("Verification email failed:", mailError.message);
-
-            return res.status(503).json({
-                success: false,
-                message: "Account created, but verification email could not be sent. Please contact support to resend it.",
-                accountCreated: true,
-            });
-        }
 
         return res.status(201).json({
             success: true,
-            message: "Registration successful. Please verify your email.",
+            message: "Registration successful. You can now log in.",
             customer: {
                 id: customer._id,
                 name: customer.name,
-                email: customer.email,
-                isEmailVerified: customer.isEmailVerified,
+                username: customer.username,
             },
         });
     } catch (error) {
         if (error.code === 11000) {
             return res.status(409).json({
                 success: false,
-                message: "An account with this email already exists.",
+                message: "That username is already taken.",
+            });
+        }
+
+        if (error.name === "ValidationError") {
+            return res.status(400).json({
+                success: false,
+                message: "Please check your username and password.",
             });
         }
 
@@ -149,82 +92,32 @@ const registerCustomer = async (req, res) => {
     }
 };
 
-// VERIFY CUSTOMER EMAIL
-const verifyCustomerEmail = async (req, res) => {
-    try {
-        const { token, email } = req.query;
-
-        if (
-            typeof token !== "string" ||
-            typeof email !== "string" ||
-            !token ||
-            !email
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Verification token and email are required.",
-            });
-        }
-
-        const customer = await User.findOne({
-            email: email.trim().toLowerCase(),
-            role: "customer",
-            emailVerificationTokenHash: hashToken(token),
-            emailVerificationExpires: { $gt: new Date() },
-        }).select("+emailVerificationTokenHash +emailVerificationExpires");
-
-        if (!customer) {
-            return res.status(400).json({
-                success: false,
-                message: "Verification link is invalid or expired.",
-            });
-        }
-
-        customer.isEmailVerified = true;
-        customer.emailVerificationTokenHash = undefined;
-        customer.emailVerificationExpires = undefined;
-
-        await customer.save();
-
-        return res.status(200).json({
-            success: true,
-            message: "Email verified successfully. You can now log in.",
-        });
-    } catch (error) {
-        console.error("Email verification error:", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Email verification failed.",
-        });
-    }
-};
-
 // CUSTOMER LOGIN
 const loginCustomer = async (req, res) => {
     try {
-        const { email, password } = req.body || {};
+        const { username, password } = req.body || {};
 
         if (
-            typeof email !== "string" ||
+            typeof username !== "string" ||
             typeof password !== "string" ||
-            !email.trim() ||
+            !username.trim() ||
             !password
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Email and password are required.",
+                message: "Username and password are required.",
             });
         }
 
         const customer = await User.findOne({
-            email: email.trim().toLowerCase(),
+            username: username.trim().toLowerCase(),
             role: "customer",
         }).select("+password");
 
         if (!customer || !(await customer.comparePassword(password))) {
             return res.status(401).json({
                 success: false,
-                message: "Invalid email or password.",
+                message: "Invalid username or password.",
             });
         }
 
@@ -235,16 +128,11 @@ const loginCustomer = async (req, res) => {
             });
         }
 
-        if (!customer.isEmailVerified) {
-            return res.status(403).json({
-                success: false,
-                message: "Please verify your email before logging in.",
-                emailVerified: false,
-            });
-        }
-
-        customer.lastLogin = new Date();
-        await customer.save();
+        // updateOne instead of save(): no re-validation, no password re-hash.
+        await User.updateOne(
+            { _id: customer._id },
+            { $set: { lastLogin: new Date() } }
+        );
 
         const token = generateCustomerToken(customer);
         setAuthCookies(res, token, "customer");
@@ -255,10 +143,9 @@ const loginCustomer = async (req, res) => {
             customer: {
                 id: customer._id,
                 name: customer.name,
-                email: customer.email,
+                username: customer.username,
                 phone: customer.phone,
                 role: customer.role,
-                isEmailVerified: customer.isEmailVerified,
             },
         });
     } catch (error) {
@@ -280,128 +167,6 @@ const logoutCustomer = async (req, res) => {
     });
 };
 
-// FORGOT CUSTOMER PASSWORD
-const forgotCustomerPassword = async (req, res) => {
-    try {
-        const { email } = req.body || {};
-
-        if (typeof email !== "string" || !email.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: "Please provide your registered email.",
-            });
-        }
-
-        const customer = await User.findOne({
-            email: email.trim().toLowerCase(),
-            role: "customer",
-            accountStatus: "active",
-        });
-
-        const message =
-            "If an eligible account exists, a password reset email will be sent.";
-
-        if (!customer) {
-            return res.status(200).json({ success: true, message });
-        }
-
-        const resetToken = createToken();
-
-        customer.passwordResetTokenHash = hashToken(resetToken);
-        customer.passwordResetExpires = new Date(Date.now() + 15 * 60 * 1000);
-
-        await customer.save();
-
-        // Link opens the storefront account page in reset mode
-        const resetUrl =
-            getFrontendUrl() + "/account?mode=reset" +
-            "&token=" + encodeURIComponent(resetToken) +
-            "&email=" + encodeURIComponent(customer.email);
-
-        try {
-            await sendPasswordResetEmail(
-                customer.email,
-                resetUrl,
-                customer.name
-            );
-        } catch (mailError) {
-            customer.passwordResetTokenHash = undefined;
-            customer.passwordResetExpires = undefined;
-            await customer.save();
-
-            console.error("Password reset email failed:", mailError.message);
-
-            return res.status(503).json({
-                success: false,
-                message: "Unable to send reset email. Please try again.",
-            });
-        }
-
-        return res.status(200).json({ success: true, message });
-    } catch (error) {
-        console.error("Forgot password error:", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Unable to process password reset request.",
-        });
-    }
-};
-
-// RESET CUSTOMER PASSWORD
-const resetCustomerPassword = async (req, res) => {
-    try {
-        const { email, token, newPassword } = req.body || {};
-
-        if (
-            typeof email !== "string" ||
-            typeof token !== "string" ||
-            typeof newPassword !== "string" ||
-            !email ||
-            !token ||
-            newPassword.length < 8 ||
-            newPassword.length > 128
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Provide valid reset details and a password of 8 to 128 characters.",
-            });
-        }
-
-        const customer = await User.findOne({
-            email: email.trim().toLowerCase(),
-            role: "customer",
-            passwordResetTokenHash: hashToken(token),
-            passwordResetExpires: { $gt: new Date() },
-        }).select("+passwordResetTokenHash +passwordResetExpires");
-
-        if (!customer) {
-            return res.status(400).json({
-                success: false,
-                message: "Password reset link is invalid or expired.",
-            });
-        }
-
-        customer.password = newPassword;
-        customer.sessionVersion = (customer.sessionVersion || 0) + 1;
-        customer.passwordResetTokenHash = undefined;
-        customer.passwordResetExpires = undefined;
-
-        await customer.save();
-        clearAuthCookies(res, "customer");
-
-        return res.status(200).json({
-            success: true,
-            message: "Password reset successful. Please log in again.",
-        });
-    } catch (error) {
-        console.error("Password reset error:", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Password reset failed.",
-        });
-    }
-};
-
 // CUSTOMER PROFILE
 const getCustomerProfile = async (req, res) => {
     const customer = req.customer;
@@ -411,10 +176,9 @@ const getCustomerProfile = async (req, res) => {
         customer: {
             id: customer._id,
             name: customer.name,
-            email: customer.email,
+            username: customer.username,
             phone: customer.phone,
             role: customer.role,
-            isEmailVerified: customer.isEmailVerified,
             lastLogin: customer.lastLogin,
             createdAt: customer.createdAt,
         },
@@ -423,10 +187,7 @@ const getCustomerProfile = async (req, res) => {
 
 module.exports = {
     registerCustomer,
-    verifyCustomerEmail,
     loginCustomer,
     logoutCustomer,
-    forgotCustomerPassword,
-    resetCustomerPassword,
     getCustomerProfile,
 };
